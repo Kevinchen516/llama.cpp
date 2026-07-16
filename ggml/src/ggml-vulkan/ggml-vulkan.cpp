@@ -66,6 +66,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV {
 #include <mutex>
 #include <future>
 #include <condition_variable>
+#include <chrono>
 #include <thread>
 
 #if defined(_MSC_VER)
@@ -709,6 +710,7 @@ struct vk_device_struct {
     bool add_rms_fusion;
     uint32_t partials_binding_alignment;
     uint32_t max_nodes_per_submit;
+    uint8_t gpu_util_target;
 
     bool shader_64b_indexing;
 
@@ -2343,6 +2345,25 @@ static void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
         }
     }
     ctx->device->device.resetFences({ ctx->fence });
+}
+
+// Sleep after a graph completes to approximate the target GPU duty cycle.
+static void ggml_vk_pace_graph(ggml_backend_vk_context * ctx, std::chrono::steady_clock::time_point graph_start) {
+    const uint8_t target = ctx->device->gpu_util_target;
+    if (target == 0) {
+        return;
+    }
+
+    const auto work_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - graph_start).count();
+    if (work_us <= 0) {
+        return;
+    }
+
+    const int64_t sleep_us = work_us * (100 - target) / target;
+    if (sleep_us > 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+    }
 }
 
 static constexpr uint32_t kSpvOpCooperativeMatrixLoadTensorNV = 5367;
@@ -6007,6 +6028,16 @@ static vk_device ggml_vk_get_device(size_t idx) {
         if (GGML_VK_MAX_NODES_PER_SUBMIT != nullptr) {
             uint32_t max_nodes_per_submit = std::stoul(GGML_VK_MAX_NODES_PER_SUBMIT);
             device->max_nodes_per_submit = std::max(max_nodes_per_submit, 1u);
+        }
+
+        device->gpu_util_target = 0;
+        const char * GGML_VK_GPU_UTIL_TARGET = getenv("GGML_VK_GPU_UTIL_TARGET");
+        if (GGML_VK_GPU_UTIL_TARGET != nullptr) {
+            const uint32_t target = std::stoul(GGML_VK_GPU_UTIL_TARGET);
+            if (target > 0 && target < 100) {
+                device->gpu_util_target = (uint8_t) target;
+                GGML_LOG_DEBUG("ggml_vulkan: GPU utilization target %u%%\n", device->gpu_util_target);
+            }
         }
 
         const bool force_disable_f16 = getenv("GGML_VK_DISABLE_F16") != nullptr;
@@ -16258,6 +16289,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     ggml_vk_submit_transfer_ctx(ctx);
 
+    const auto graph_start = ctx->device->gpu_util_target > 0
+        ? std::chrono::steady_clock::now()
+        : std::chrono::steady_clock::time_point{};
+
     vk_context compute_ctx;
     if (vk_perf_logger_enabled) {
         // allocate/resize the query pool
@@ -16632,7 +16667,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->perf_logger->print_timings();
     }
 
-    if (!ctx->device->support_async) {
+    if (ctx->device->gpu_util_target > 0) {
+        ggml_vk_synchronize(ctx);
+        ggml_vk_pace_graph(ctx, graph_start);
+    } else if (!ctx->device->support_async) {
         ggml_vk_synchronize(ctx);
     }
 
